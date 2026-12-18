@@ -1,0 +1,140 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --bg-canvas: #f2f4f8;
+    --bg-surface: rgba(255, 255, 255, 0.78);
+    --bg-elevated: rgba(255, 255, 255, 0.92);
+    --border-subtle: rgba(15, 23, 42, 0.09);
+    --text-primary: #0f172a;
+    --text-secondary: #475569;
+  }
+
+  .dark {
+    --bg-canvas: #04050a;
+    --bg-surface: rgba(16, 19, 28, 0.68);
+    --bg-elevated: rgba(24, 28, 40, 0.84);
+    --border-subtle: rgba(255, 255, 255, 0.11);
+    --text-primary: #f8fafc;
+    --text-secondary: #94a3b8;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    overflow: hidden;
+  }
+
+  body {
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", system-ui, sans-serif;
+    transition: background-color 0.35s ease, color 0.35s ease;
+  }
+}
+
+/* Sleek Apple-style internal scrollbar for long sub-pages (never on main menu) */
+.apple-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.35) transparent;
+}
+.apple-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+.apple-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.apple-scroll::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.32);
+  border-radius: 9999px;
+}
+.apple-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.55);
+}
+
+.apple-glass {
+  background: var(--bg-surface);
+  backdrop-filter: blur(28px) saturate(180%);
+  -webkit-backdrop-filter: blur(28px) saturate(180%);
+  border: 1px solid var(--border-subtle);
+}
+
+.apple-card-elevated {
+  background: var(--bg-elevated);
+  backdrop-filter: blur(24px) saturate(160%);
+  -webkit-backdrop-filter: blur(24px) saturate(160%);
+  border: 1px solid var(--border-subtle);
+}
+
+.perspective-stage {
+  perspective: 1600px;
+}
+
+.preserve-3d {
+  transform-style: preserve-3d;
+}
+
+/* Dual-handle range slider: only thumbs capture pointer events so Start & End never block each other */
+.dual-range-input {
+  pointer-events: none;
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+}
+
+.dual-range-input::-webkit-slider-thumb {
+  pointer-events: auto;
+  -webkit-appearance: none;
+  appearance: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 9999px;
+  background: #ffffff;
+  border: 3px solid #2563eb;
+  box-shadow: 0 2px 10px rgba(37, 99, 235, 0.5);
+  cursor: grab;
+  transition: transform 0.15s ease;
+}
+
+.dual-range-input::-webkit-slider-thumb:active {
+  cursor: grabbing;
+  transform: scale(1.18);
+}
+
+.dual-range-input.end-thumb::-webkit-slider-thumb {
+  border-color: #06b6d4;
+  box-shadow: 0 2px 10px rgba(6, 182, 212, 0.5);
+}
+
+.dual-range-input::-moz-range-thumb {
+  pointer-events: auto;
+  width: 20px;
+  height: 20px;
+  border-radius: 9999px;
+  background: #ffffff;
+  border: 3px solid #2563eb;
+  box-shadow: 0 2px 10px rgba(37, 99, 235, 0.5);
+  cursor: grab;
+}
+
+.dual-range-input.end-thumb::-moz-range-thumb {
+  border-color: #06b6d4;
+  box-shadow: 0 2px 10px rgba(6, 182, 212, 0.5);
+}
+
+@keyframes starTwinkle {
+  0%, 100% { opacity: 0.25; transform: scale(0.95); }
+  50% { opacity: 0.95; transform: scale(1.2); }
+}
+
+.star-twinkle {
+  animation: starTwinkle var(--twinkle-dur, 4s) ease-in-out infinite;
+}
+
+@keyframes globeSpin {
+  0% { transform: rotateY(0deg); }
+  100% { transform: rotateY(360deg); }
+}

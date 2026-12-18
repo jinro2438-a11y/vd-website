@@ -1,0 +1,9 @@
+backend/.venv/
+backend/**/__pycache__/
+backend/embedded_config.json
+backend/.env
+frontend/node_modules/
+frontend/dist/
+frontend/tsconfig.tsbuildinfo
+*.log
+.DS_Store
