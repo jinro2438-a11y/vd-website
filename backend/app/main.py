@@ -25,6 +25,7 @@ from .config import (
 )
 from .engines.base import ExtractionError
 from .engines.orchestrator import orchestrator
+from .engines.platform_fallbacks import parse_invidious_payload
 from .models import (
     AdminOverviewResponse,
     AppConfigState,
@@ -526,6 +527,43 @@ async def inspect_video(req: InspectRequest, request: Request) -> VideoInspectRe
         preview_available=bool(result.preview_url),
         engine_used=result.engine_name,
         fallback_chain=attempted,
+        qualities=qualities,
+        audio_options=audio_options,
+        subtitles=subtitles,
+        chapters=chapters,
+        warnings=result.warnings,
+    )
+
+
+class InvidiousRelayPayloadRequest(BaseModel):
+    url: str
+    vid: str
+    host: str
+    payload: dict
+
+
+@app.post("/api/inspect/invidious", response_model=VideoInspectResponse)
+async def inspect_from_browser_relay(req: InvidiousRelayPayloadRequest, request: Request) -> VideoInspectResponse:
+    await _require_user(request)
+    try:
+        result = parse_invidious_payload(req.payload, req.host, req.vid, req.url.strip())
+    except ExtractionError as exc:
+        raise HTTPException(status_code=422, detail={"message": str(exc), "requires_auth": False})
+    raw = result.raw_info
+    qualities, audio_options = analyze_qualities(raw)
+    subtitles = extract_subtitles_list(raw)
+    chapters = extract_chapters_list(raw)
+    return VideoInspectResponse(
+        id=str(raw.get("id") or req.vid),
+        url=req.url.strip(),
+        platform="youtube",
+        title=str(raw.get("title") or "Untitled Media"),
+        channel=str(raw.get("uploader") or "YouTube"),
+        duration=float(raw.get("duration") or 0.0),
+        thumbnail=raw.get("thumbnail"),
+        preview_available=bool(result.preview_url),
+        engine_used="Browser Relay Bridge",
+        fallback_chain=["Browser CORS Relay"],
         qualities=qualities,
         audio_options=audio_options,
         subtitles=subtitles,

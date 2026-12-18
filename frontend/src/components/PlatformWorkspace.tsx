@@ -40,6 +40,43 @@ interface PlatformWorkspaceProps {
   onJobCreated: (job: JobStatusResponse) => void;
 }
 
+function extractYouTubeId(url: string): string | null {
+  const m = url.match(/(?:v=|youtu\.be\/|shorts\/|embed\/)([A-Za-z0-9_-]{11})/);
+  return m ? m[1] : null;
+}
+
+async function browserInvidiousFallback(
+  url: string
+): Promise<VideoInspectResponse | null> {
+  const vid = extractYouTubeId(url);
+  if (!vid) return null;
+  const hosts = [
+    "https://yt.chocolatemoo53.com",
+    "https://inv.nadeko.net",
+    "https://invidious.nerdvpn.de",
+  ];
+  for (const host of hosts) {
+    try {
+      const resp = await fetch(`${host}/api/v1/videos/${vid}`);
+      if (!resp.ok) continue;
+      const json = (await resp.json()) as Record<string, unknown>;
+      const hasFormats =
+        (Array.isArray(json.adaptiveFormats) && json.adaptiveFormats.length > 0) ||
+        (Array.isArray(json.formatStreams) && json.formatStreams.length > 0);
+      if (!hasFormats) continue;
+      return await apiClient.inspectInvidiousPayload({
+        url,
+        vid,
+        host,
+        payload: json,
+      });
+    } catch {
+      // try next relay
+    }
+  }
+  return null;
+}
+
 export const PlatformWorkspace: React.FC<PlatformWorkspaceProps> = ({
   platform,
   onChangePlatform,
@@ -97,10 +134,21 @@ export const PlatformWorkspace: React.FC<PlatformWorkspaceProps> = ({
       setInspecting(true);
       setError(null);
       try {
-        const res = await apiClient.inspectVideo({
-          url: normalized,
-          platform,
-        });
+        let res: VideoInspectResponse;
+        try {
+          res = await apiClient.inspectVideo({
+            url: normalized,
+            platform,
+          });
+        } catch (primaryErr) {
+          if (platform === "youtube") {
+            const bridged = await browserInvidiousFallback(normalized);
+            if (!bridged) throw primaryErr;
+            res = bridged;
+          } else {
+            throw primaryErr;
+          }
+        }
         if (res.platform && res.platform !== platform) {
           onSwitchWithUrl(res.platform, normalized, true);
           return;

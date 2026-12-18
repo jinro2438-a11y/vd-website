@@ -352,6 +352,111 @@ def _parse_height(label: Any, size_str: Any) -> tuple[Optional[int], Optional[in
     return w, h
 
 
+def parse_invidious_payload(
+    data: dict[str, Any],
+    host: str,
+    vid: str,
+    url: str,
+) -> ExtractionResult:
+    clean_host = host.rstrip("/")
+    formats: list[dict[str, Any]] = []
+
+    for i, fs in enumerate(data.get("formatStreams") or []):
+        if not fs.get("url"):
+            continue
+        w, h = _parse_height(fs.get("qualityLabel"), fs.get("size"))
+        itag = str(fs.get("itag") or i)
+        proxy_u = f"{clean_host}/latest_version?id={vid}&itag={itag}&local=true"
+        formats.append(
+            {
+                "format_id": f"inv-fs-{itag}",
+                "url": fs["url"],
+                "proxy_url": proxy_u,
+                "ext": (fs.get("container") or "mp4").lower(),
+                "width": w,
+                "height": h or 720,
+                "fps": fs.get("fps"),
+                "vcodec": "h264",
+                "acodec": "aac",
+                "protocol": "https",
+            }
+        )
+
+    for i, af in enumerate(data.get("adaptiveFormats") or []):
+        if not af.get("url"):
+            continue
+        itag = str(af.get("itag") or f"af{i}")
+        mime_type = str(af.get("type") or "")
+        vc, ac = _parse_codecs_from_type(mime_type)
+        w, h = _parse_height(af.get("qualityLabel"), af.get("size"))
+        if vc != "none" and not h:
+            continue
+        ext = "webm" if "webm" in mime_type.lower() else ("m4a" if vc == "none" else "mp4")
+        clen = int(af["clen"]) if str(af.get("clen") or "").isdigit() else None
+        bitrate_bps = int(af["bitrate"]) if str(af.get("bitrate") or "").isdigit() else None
+        proxy_u = f"{clean_host}/latest_version?id={vid}&itag={itag}&local=true"
+        formats.append(
+            {
+                "format_id": f"inv-af-{itag}",
+                "url": af["url"],
+                "proxy_url": proxy_u,
+                "ext": ext,
+                "width": w,
+                "height": h,
+                "fps": af.get("fps"),
+                "vcodec": vc,
+                "acodec": ac,
+                "filesize": clen,
+                "tbr": int(bitrate_bps / 1000) if bitrate_bps and vc != "none" else None,
+                "abr": int(bitrate_bps / 1000) if bitrate_bps and vc == "none" else None,
+                "protocol": "https",
+            }
+        )
+
+    if not formats:
+        raise ExtractionError("Invidious empty formats")
+
+    subtitles: dict[str, list[dict[str, str]]] = {}
+    auto_captions: dict[str, list[dict[str, str]]] = {}
+    for cap in data.get("captions") or []:
+        code = str(cap.get("language_code") or "").strip()
+        cap_url = cap.get("url")
+        if not code or not cap_url:
+            continue
+        full_cap_url = f"{clean_host}{cap_url}" if str(cap_url).startswith("/") else str(cap_url)
+        label = str(cap.get("label") or "")
+        bucket = auto_captions if "auto" in label.lower() else subtitles
+        bucket.setdefault(code, []).append({"url": full_cap_url, "ext": "vtt"})
+
+    thumbs = data.get("videoThumbnails") or []
+    best_thumb = next((t.get("url") for t in thumbs if t.get("quality") in ("maxresdefault", "sddefault", "high")), None)
+    if not best_thumb and thumbs:
+        best_thumb = thumbs[0].get("url")
+
+    muxed_preview = next(
+        (f.get("proxy_url") or f["url"] for f in formats if f.get("acodec") != "none" and f.get("vcodec") != "none"),
+        None,
+    )
+    info = {
+        "id": vid,
+        "title": data.get("title") or f"YouTube {vid}",
+        "uploader": data.get("author") or "YouTube",
+        "duration": float(data.get("lengthSeconds") or 0),
+        "thumbnail": best_thumb,
+        "formats": formats,
+        "subtitles": subtitles,
+        "automatic_captions": auto_captions,
+        "webpage_url": url,
+    }
+    return ExtractionResult(
+        raw_info=info,
+        engine_name="YouTube Invidious Relay",
+        platform="youtube",
+        preview_url=muxed_preview,
+        is_direct_stream=True,
+    )
+
+
 class YouTubeRelayFallbackEngine(DirectStreamBaseEngine):
     name = "YouTube Piped & Invidious Relay"
     tier = 3
@@ -379,7 +484,7 @@ class YouTubeRelayFallbackEngine(DirectStreamBaseEngine):
 
         hosts: list[str] = list(self.DEFAULT_INVIDIOUS_HOSTS)
         try:
-            r = await client.get("https://api.invidious.io/instances.json", timeout=4)
+            r = await client.get("https://api.invidious.io/instances.json", timeout=2.5)
             if r.status_code == 200:
                 for entry in r.json():
                     if not (isinstance(entry, list) and len(entry) >= 2 and isinstance(entry[1], dict)):
@@ -468,106 +573,21 @@ class YouTubeRelayFallbackEngine(DirectStreamBaseEngine):
         )
 
     async def _query_invidious(self, client: httpx.AsyncClient, host: str, vid: str, url: str) -> ExtractionResult:
-        resp = await client.get(f"{host}/api/v1/videos/{vid}", headers=BROWSER_HEADERS)
-        if resp.status_code != 200:
-            raise ExtractionError(f"Invidious {resp.status_code}")
-        data = resp.json()
-        formats: list[dict[str, Any]] = []
-
-        for i, fs in enumerate(data.get("formatStreams") or []):
-            if not fs.get("url"):
-                continue
-            w, h = _parse_height(fs.get("qualityLabel"), fs.get("size"))
-            itag = str(fs.get("itag") or i)
-            proxy_u = f"{host}/latest_version?id={vid}&itag={itag}&local=true"
-            formats.append(
-                {
-                    "format_id": f"inv-fs-{itag}",
-                    "url": fs["url"],
-                    "proxy_url": proxy_u,
-                    "ext": (fs.get("container") or "mp4").lower(),
-                    "width": w,
-                    "height": h or 720,
-                    "fps": fs.get("fps"),
-                    "vcodec": "h264",
-                    "acodec": "aac",
-                    "protocol": "https",
-                }
-            )
-
-        for i, af in enumerate(data.get("adaptiveFormats") or []):
-            if not af.get("url"):
-                continue
-            itag = str(af.get("itag") or f"af{i}")
-            mime_type = str(af.get("type") or "")
-            vc, ac = _parse_codecs_from_type(mime_type)
-            w, h = _parse_height(af.get("qualityLabel"), af.get("size"))
-            if vc != "none" and not h:
-                continue
-            ext = "webm" if "webm" in mime_type.lower() else ("m4a" if vc == "none" else "mp4")
-            clen = int(af["clen"]) if str(af.get("clen") or "").isdigit() else None
-            bitrate_bps = int(af["bitrate"]) if str(af.get("bitrate") or "").isdigit() else None
-            proxy_u = f"{host}/latest_version?id={vid}&itag={itag}&local=true"
-            formats.append(
-                {
-                    "format_id": f"inv-af-{itag}",
-                    "url": af["url"],
-                    "proxy_url": proxy_u,
-                    "ext": ext,
-                    "width": w,
-                    "height": h,
-                    "fps": af.get("fps"),
-                    "vcodec": vc,
-                    "acodec": ac,
-                    "filesize": clen,
-                    "tbr": int(bitrate_bps / 1000) if bitrate_bps and vc != "none" else None,
-                    "abr": int(bitrate_bps / 1000) if bitrate_bps and vc == "none" else None,
-                    "protocol": "https",
-                }
-            )
-
-        if not formats:
-            raise ExtractionError("Invidious empty formats")
-
-        subtitles: dict[str, list[dict[str, str]]] = {}
-        auto_captions: dict[str, list[dict[str, str]]] = {}
-        for cap in data.get("captions") or []:
-            code = str(cap.get("language_code") or "").strip()
-            cap_url = cap.get("url")
-            if not code or not cap_url:
-                continue
-            full_cap_url = f"{host}{cap_url}" if str(cap_url).startswith("/") else str(cap_url)
-            label = str(cap.get("label") or "")
-            bucket = auto_captions if "auto" in label.lower() else subtitles
-            bucket.setdefault(code, []).append({"url": full_cap_url, "ext": "vtt"})
-
-        thumbs = data.get("videoThumbnails") or []
-        best_thumb = next((t.get("url") for t in thumbs if t.get("quality") in ("maxresdefault", "sddefault", "high")), None)
-        if not best_thumb and thumbs:
-            best_thumb = thumbs[0].get("url")
-
-        muxed_preview = next(
-            (f.get("proxy_url") or f["url"] for f in formats if f.get("acodec") != "none" and f.get("vcodec") != "none"),
-            None,
-        )
-        info = {
-            "id": vid,
-            "title": data.get("title") or f"YouTube {vid}",
-            "uploader": data.get("author") or "YouTube",
-            "duration": float(data.get("lengthSeconds") or 0),
-            "thumbnail": best_thumb,
-            "formats": formats,
-            "subtitles": subtitles,
-            "automatic_captions": auto_captions,
-            "webpage_url": url,
-        }
-        return ExtractionResult(
-            raw_info=info,
-            engine_name="YouTube Invidious Relay",
-            platform="youtube",
-            preview_url=muxed_preview,
-            is_direct_stream=True,
-        )
+        last_status = "err"
+        for attempt in range(2):
+            resp = await client.get(f"{host}/api/v1/videos/{vid}", headers=BROWSER_HEADERS)
+            if resp.status_code != 200:
+                last_status = str(resp.status_code)
+                raise ExtractionError(f"{host}: HTTP {last_status}")
+            data = resp.json()
+            try:
+                return parse_invidious_payload(data, host, vid, url)
+            except ExtractionError:
+                last_status = "empty_formats"
+                if attempt == 0:
+                    await asyncio.sleep(0.4)
+                    continue
+        raise ExtractionError(f"{host}: {last_status}")
 
     async def extract_info(
         self,
@@ -581,7 +601,8 @@ class YouTubeRelayFallbackEngine(DirectStreamBaseEngine):
             raise ExtractionError("Could not parse YouTube video ID")
         vid = vid_match.group(1)
 
-        async with httpx.AsyncClient(timeout=8, follow_redirects=True) as client:
+        errs: list[str] = []
+        async with httpx.AsyncClient(timeout=12, follow_redirects=True) as client:
             inv_hosts = await self._discover_invidious_hosts(client)
             tasks = [
                 *[asyncio.create_task(self._query_invidious(client, h, vid, url)) for h in inv_hosts],
@@ -595,14 +616,15 @@ class YouTubeRelayFallbackEngine(DirectStreamBaseEngine):
                             if not t.done():
                                 t.cancel()
                         return res
-                    except Exception:
+                    except Exception as exc:
+                        errs.append(str(exc))
                         continue
             finally:
                 for t in tasks:
                     if not t.done():
                         t.cancel()
 
-        raise ExtractionError("YouTube relay mirrors unavailable")
+        raise ExtractionError(f"YouTube relays unavailable ({'; '.join(errs[:4])})")
 
 
 class SocialMediaParserEngine(DirectStreamBaseEngine):

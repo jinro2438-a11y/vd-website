@@ -272,6 +272,18 @@ export const apiClient = {
     });
   },
 
+  inspectInvidiousPayload(payload: {
+    url: string;
+    vid: string;
+    host: string;
+    payload: Record<string, unknown>;
+  }): Promise<VideoInspectResponse> {
+    return requestJson<VideoInspectResponse>("/api/inspect/invidious", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
   startDownload(payload: DownloadRequest): Promise<JobStatusResponse> {
     return requestJson<JobStatusResponse>("/api/download", {
       method: "POST",
