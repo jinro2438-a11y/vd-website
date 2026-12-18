@@ -56,16 +56,17 @@ def _pick_preview_url(info: dict[str, Any]) -> Optional[str]:
 def _base_ydl_opts(
     cookie_file: Optional[str] = None,
     browser_cookies: Optional[str] = None,
+    for_inspect: bool = False,
 ) -> dict[str, Any]:
     opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "geo_bypass": True,
-        "socket_timeout": 60,
-        "retries": 10,
-        "fragment_retries": 10,
-        "file_access_retries": 5,
+        "socket_timeout": 8 if for_inspect else 60,
+        "retries": 1 if for_inspect else 10,
+        "fragment_retries": 1 if for_inspect else 10,
+        "file_access_retries": 2 if for_inspect else 5,
         "concurrent_fragment_downloads": 8,
         "http_chunk_size": 10485760,
         "buffersize": 65536,
@@ -119,7 +120,7 @@ class YtDlpPrimaryEngine(EngineStrategy):
         cookie_file: Optional[str] = None,
         browser_cookies: Optional[str] = None,
     ) -> ExtractionResult:
-        opts = _base_ydl_opts(cookie_file, browser_cookies)
+        opts = _base_ydl_opts(cookie_file, browser_cookies, for_inspect=True)
         opts.update(self._platform_opts(platform))
         opts["skip_download"] = True
 
@@ -163,7 +164,8 @@ class YtDlpPrimaryEngine(EngineStrategy):
         if merge_output_format:
             opts["merge_output_format"] = merge_output_format
         if extra_opts:
-            opts.update(extra_opts)
+            cleaned_extra = {k: v for k, v in extra_opts.items() if not str(k).startswith("vdpm_")}
+            opts.update(cleaned_extra)
 
         if progress_cb:
             def _hook(d: dict[str, Any]) -> None:
@@ -199,9 +201,9 @@ class YtDlpClientRotationEngine(EngineStrategy):
     def _client_profiles(self, platform: PlatformId) -> list[dict[str, Any]]:
         if platform == "youtube":
             return [
-                {"extractor_args": {"youtube": {"player_client": ["ios", "mweb"]}}},
-                {"extractor_args": {"youtube": {"player_client": ["tv_embedded", "mediaconnect"]}}},
                 {"extractor_args": {"youtube": {"player_client": ["android_vr"]}}},
+                {"extractor_args": {"youtube": {"player_client": ["ios", "mweb"]}}},
+                {"extractor_args": {"youtube": {"player_client": ["tv_simply", "tv_embedded"]}}},
             ]
         if platform == "tiktok":
             return [
@@ -228,9 +230,10 @@ class YtDlpClientRotationEngine(EngineStrategy):
         cookie_file: Optional[str] = None,
         browser_cookies: Optional[str] = None,
     ) -> ExtractionResult:
-        last_err: Optional[Exception] = None
-        for idx, profile in enumerate(self._client_profiles(platform)):
-            opts = _base_ydl_opts(cookie_file, browser_cookies)
+        profiles = self._client_profiles(platform)
+
+        async def _try_profile(idx: int, profile: dict[str, Any]) -> ExtractionResult:
+            opts = _base_ydl_opts(cookie_file, browser_cookies, for_inspect=True)
             opts.update(profile)
             opts["skip_download"] = True
 
@@ -243,17 +246,30 @@ class YtDlpClientRotationEngine(EngineStrategy):
                         info = info["entries"][0]
                     return copy.deepcopy(info)
 
-            try:
-                info = await asyncio.to_thread(_run)
-                return ExtractionResult(
-                    raw_info=info,
-                    engine_name=f"{self.name} (#{idx + 1})",
-                    platform=platform,
-                    preview_url=_pick_preview_url(info),
-                )
-            except Exception as exc:
-                last_err = exc
-                continue
+            info = await asyncio.to_thread(_run)
+            return ExtractionResult(
+                raw_info=info,
+                engine_name=f"{self.name} (#{idx + 1})",
+                platform=platform,
+                preview_url=_pick_preview_url(info),
+            )
+
+        tasks = [asyncio.create_task(_try_profile(i, p)) for i, p in enumerate(profiles)]
+        last_err: Optional[Exception] = None
+        try:
+            for coro in asyncio.as_completed(tasks):
+                try:
+                    res = await coro
+                    for t in tasks:
+                        if not t.done():
+                            t.cancel()
+                    return res
+                except Exception as exc:
+                    last_err = exc
+        finally:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
 
         msg = str(last_err or "All rotated yt-dlp clients failed")
         raise ExtractionError(msg, requires_auth=_is_auth_error(msg), retryable=True)
@@ -279,7 +295,8 @@ class YtDlpClientRotationEngine(EngineStrategy):
             if merge_output_format:
                 opts["merge_output_format"] = merge_output_format
             if extra_opts:
-                opts.update(extra_opts)
+                cleaned_extra = {k: v for k, v in extra_opts.items() if not str(k).startswith("vdpm_")}
+                opts.update(cleaned_extra)
             if progress_cb:
                 def _hook(d: dict[str, Any]) -> None:
                     if d.get("status") == "downloading":

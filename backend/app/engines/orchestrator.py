@@ -40,8 +40,8 @@ class ExtractionOrchestrator:
         self.engines: list[EngineStrategy] = [
             YtDlpPrimaryEngine(),             # Tier 1
             YtDlpClientRotationEngine(),      # Tier 2
-            CobaltMirrorEngine(),             # Tier 3
-            YouTubeRelayFallbackEngine(),     # Tier 4
+            YouTubeRelayFallbackEngine(),     # Tier 3
+            CobaltMirrorEngine(),             # Tier 4
             SocialMediaParserEngine(),        # Tier 5
             XTwitterMirrorEngine(),           # Tier 6
             YtDlpGenericFallbackEngine(),     # Tier 7
@@ -74,6 +74,44 @@ class ExtractionOrchestrator:
         attempted: list[str] = []
         auth_failures: list[str] = []
         errors: list[str] = []
+
+        if platform == "youtube" and not cookie_file and not browser_cookies:
+            # Start YouTube Relay concurrently so cloud/datacenter failover is instant when YouTube blocks yt-dlp
+            relay_engine = next((e for e in pipeline if e.name == "YouTube Piped & Invidious Relay"), None)
+            primary_engine = next((e for e in pipeline if e.name == "yt-dlp Core High-Fidelity"), None)
+            if relay_engine and primary_engine:
+                relay_task = asyncio.create_task(
+                    relay_engine.extract_info(url=url, platform=platform, cookie_file=None, browser_cookies=None)
+                )
+                attempted.append(primary_engine.name)
+                try:
+                    result = await primary_engine.extract_info(
+                        url=url,
+                        platform=platform,
+                        cookie_file=cookie_file,
+                        browser_cookies=browser_cookies,
+                    )
+                    if not relay_task.done():
+                        relay_task.cancel()
+                    self.metrics[primary_engine.name].success_count += 1
+                    self.metrics[primary_engine.name].last_error = None
+                    return result, attempted
+                except Exception as exc:
+                    self.metrics[primary_engine.name].failure_count += 1
+                    self.metrics[primary_engine.name].last_error = str(exc)[:200]
+                    errors.append(f"{primary_engine.name}: {exc}")
+
+                attempted.append(relay_engine.name)
+                try:
+                    result = await relay_task
+                    self.metrics[relay_engine.name].success_count += 1
+                    self.metrics[relay_engine.name].last_error = None
+                    return result, attempted
+                except Exception as exc:
+                    self.metrics[relay_engine.name].failure_count += 1
+                    self.metrics[relay_engine.name].last_error = str(exc)[:200]
+                    errors.append(f"{relay_engine.name}: {exc}")
+                pipeline = [e for e in pipeline if e not in (primary_engine, relay_engine)]
 
         for engine in pipeline:
             attempted.append(engine.name)
@@ -155,6 +193,44 @@ class ExtractionOrchestrator:
         platform = detect_platform(url, platform_hint)
         pipeline = self.pipeline_for(platform)
         errors: list[str] = []
+
+        if platform == "youtube" and not cookie_file and not browser_cookies:
+            # Start YouTube Relay concurrently so cloud/datacenter failover is instant when YouTube blocks yt-dlp
+            relay_engine = next((e for e in pipeline if e.name == "YouTube Piped & Invidious Relay"), None)
+            primary_engine = next((e for e in pipeline if e.name == "yt-dlp Core High-Fidelity"), None)
+            if relay_engine and primary_engine:
+                relay_task = asyncio.create_task(
+                    relay_engine.extract_info(url=url, platform=platform, cookie_file=None, browser_cookies=None)
+                )
+                attempted.append(primary_engine.name)
+                try:
+                    result = await primary_engine.extract_info(
+                        url=url,
+                        platform=platform,
+                        cookie_file=cookie_file,
+                        browser_cookies=browser_cookies,
+                    )
+                    if not relay_task.done():
+                        relay_task.cancel()
+                    self.metrics[primary_engine.name].success_count += 1
+                    self.metrics[primary_engine.name].last_error = None
+                    return result, attempted
+                except Exception as exc:
+                    self.metrics[primary_engine.name].failure_count += 1
+                    self.metrics[primary_engine.name].last_error = str(exc)[:200]
+                    errors.append(f"{primary_engine.name}: {exc}")
+
+                attempted.append(relay_engine.name)
+                try:
+                    result = await relay_task
+                    self.metrics[relay_engine.name].success_count += 1
+                    self.metrics[relay_engine.name].last_error = None
+                    return result, attempted
+                except Exception as exc:
+                    self.metrics[relay_engine.name].failure_count += 1
+                    self.metrics[relay_engine.name].last_error = str(exc)[:200]
+                    errors.append(f"{relay_engine.name}: {exc}")
+                pipeline = [e for e in pipeline if e not in (primary_engine, relay_engine)]
 
         for engine in pipeline:
             try:

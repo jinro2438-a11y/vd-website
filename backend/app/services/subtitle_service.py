@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 from typing import Optional
 
+import httpx
 import yt_dlp
 
 from ..config import ENABLE_LOCAL_BROWSER_COOKIES
@@ -43,10 +44,11 @@ async def fetch_subtitle_files(
     base_name: str,
     cookie_file: Optional[str] = None,
     browser_cookies: Optional[str] = None,
+    raw_info: Optional[dict] = None,
 ) -> tuple[Optional[Path], Optional[Path]]:
     """
-    Downloads subtitle in SRT (preferred) and produces clean plain-text transcript.
-    Returns (srt_path, txt_path).
+    Downloads subtitle in SRT/VTT and produces clean plain-text transcript.
+    Returns (sub_path, txt_path).
     """
     out_tmpl = str(output_dir / f"{base_name}.%(ext)s")
     opts: dict = {
@@ -59,6 +61,8 @@ async def fetch_subtitle_files(
         "subtitlesformat": "srt/vtt/best",
         "outtmpl": out_tmpl,
         "convertsubtitles": "srt",
+        "socket_timeout": 12,
+        "retries": 2,
     }
     if cookie_file:
         opts["cookiefile"] = cookie_file
@@ -69,12 +73,31 @@ async def fetch_subtitle_files(
         with yt_dlp.YoutubeDL(opts) as ydl:
             ydl.download([url])
 
-    await asyncio.to_thread(_run)
+    try:
+        await asyncio.to_thread(_run)
+    except Exception:
+        pass
 
     srt_candidates = sorted(output_dir.glob(f"{base_name}*.srt"))
     vtt_candidates = sorted(output_dir.glob(f"{base_name}*.vtt"))
 
     sub_path: Optional[Path] = srt_candidates[0] if srt_candidates else (vtt_candidates[0] if vtt_candidates else None)
+
+    # Relay fallback: fetch caption URL directly from raw_info if yt-dlp couldn't download it
+    if not sub_path and raw_info:
+        tracks = (raw_info.get("subtitles") or {}).get(lang) or (raw_info.get("automatic_captions") or {}).get(lang) or []
+        cap_url = next((t.get("url") for t in tracks if isinstance(t, dict) and t.get("url")), None)
+        if cap_url:
+            try:
+                async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
+                    resp = await client.get(cap_url, headers={"User-Agent": "Mozilla/5.0"})
+                    if resp.status_code == 200 and resp.text.strip():
+                        vtt_target = output_dir / f"{base_name}.{lang}.vtt"
+                        vtt_target.write_text(resp.text, encoding="utf-8")
+                        sub_path = vtt_target
+            except Exception:
+                pass
+
     if not sub_path:
         return None, None
 

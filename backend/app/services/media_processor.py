@@ -305,6 +305,7 @@ async def process_download_job(
                 base_name=base_name,
                 cookie_file=cookie_file,
                 browser_cookies=req.browser_cookies,
+                raw_info=raw_info,
             )
             if req.subtitles_only and sub_path and sub_path.exists():
                 artifacts.append(_make_artifact(sub_path, "subtitles"))
@@ -377,6 +378,7 @@ async def process_download_job(
 
                         extra_sec: dict[str, Any] = {
                             "download_ranges": download_range_func(None, [(start_t, end_t)]),
+                            "vdpm_clip_range": (start_t, end_t, req.exact_cut),
                         }
                         if req.exact_cut:
                             extra_sec["force_keyframes_at_cuts"] = True

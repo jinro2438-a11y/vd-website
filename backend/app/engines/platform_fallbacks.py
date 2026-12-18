@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import re
+import time
 from pathlib import Path
 from typing import Any, Optional
 
 import httpx
 from bs4 import BeautifulSoup
 
+from ..config import FFMPEG_BIN
 from ..models import PlatformId
 from .base import EngineStrategy, ExtractionError, ExtractionResult
 from .fast_downloader import fast_download_url
@@ -43,6 +46,100 @@ async def _download_direct_stream(
         raise ExtractionError(str(exc)) from exc
 
 
+async def _download_with_proxy_fallback(
+    fmt: dict[str, Any],
+    out_path: Path,
+    progress_cb: Optional[Any] = None,
+    label: str = "Downloading media stream",
+) -> str:
+    urls = [u for u in (fmt.get("url"), fmt.get("proxy_url")) if isinstance(u, str) and u.startswith("http")]
+    headers = fmt.get("http_headers") or BROWSER_HEADERS
+    last_err: Optional[Exception] = None
+    for candidate in urls:
+        try:
+            return await _download_direct_stream(
+                candidate,
+                headers,
+                out_path,
+                progress_cb=progress_cb,
+                label=label,
+            )
+        except Exception as exc:
+            last_err = exc
+            continue
+    raise ExtractionError(f"All stream mirrors failed: {last_err}")
+
+
+def _parse_selector_prefs(format_selector: str) -> tuple[bool, int, bool]:
+    """Extract (audio_only, max_height, prefer_save_data) from format_selector."""
+    audio_only = format_selector.strip().startswith("bestaudio")
+    m = re.search(r"height<=(\d+)", format_selector)
+    max_h = int(m.group(1)) if m else 1080
+    prefer_save = "av01" in format_selector or "vp0" in format_selector
+    return audio_only, max_h, prefer_save
+
+
+def _pick_video_and_audio(
+    formats: list[dict[str, Any]],
+    format_selector: str,
+) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]], bool]:
+    audio_only, max_h, prefer_save = _parse_selector_prefs(format_selector)
+    audios = [
+        f
+        for f in formats
+        if f.get("vcodec") in (None, "none") and f.get("acodec") not in (None, "none") and f.get("url")
+    ]
+    audios.sort(
+        key=lambda f: (
+            1 if str(f.get("ext")) in ("m4a", "mp4") else 0,
+            float(f.get("abr") or f.get("tbr") or 0),
+        ),
+        reverse=True,
+    )
+    best_audio = audios[0] if audios else None
+
+    if audio_only:
+        if best_audio:
+            return None, best_audio, True
+        # Fall back to any stream with audio
+        with_a = [f for f in formats if f.get("acodec") not in (None, "none") and f.get("url")]
+        return (None, with_a[0] if with_a else (formats[0] if formats else None), True)
+
+    videos = [f for f in formats if f.get("vcodec") not in (None, "none") and f.get("url")]
+    if not videos:
+        return None, best_audio, False
+
+    under = [f for f in videos if (int(f.get("height") or 0) or 720) <= max_h]
+    pool = under or videos
+    max_avail_h = max(int(f.get("height") or 0) for f in pool)
+    best_tier = [f for f in pool if int(f.get("height") or 0) == max_avail_h] or pool
+
+    def _video_score(f: dict[str, Any]) -> tuple:
+        vc = str(f.get("vcodec") or "").lower()
+        is_lite = ("av01" in vc or "av1" in vc or "vp9" in vc or "vp09" in vc)
+        is_h264 = ("avc" in vc or "h264" in vc)
+        codec_rank = (1 if is_lite else 0) if prefer_save else (1 if is_h264 else 0)
+        has_audio = 1 if f.get("acodec") not in (None, "none") else 0
+        return (codec_rank, has_audio, float(f.get("fps") or 30), float(f.get("tbr") or 0))
+
+    best_video = max(best_tier, key=_video_score)
+    needs_audio = best_video.get("acodec") in (None, "none")
+    return best_video, (best_audio if needs_audio else None), False
+
+
+async def _run_ffmpeg_cmd(args: list[str]) -> None:
+    proc = await asyncio.create_subprocess_exec(
+        FFMPEG_BIN,
+        "-y",
+        *args,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, stderr = await proc.communicate()
+    if proc.returncode != 0:
+        raise ExtractionError(f"FFmpeg mux failed: {stderr.decode(errors='ignore')[-240:]}")
+
+
 class DirectStreamBaseEngine(EngineStrategy):
     async def download_media(
         self,
@@ -58,26 +155,105 @@ class DirectStreamBaseEngine(EngineStrategy):
     ) -> str:
         res = await self.extract_info(url, platform, cookie_file, browser_cookies)
         formats = res.raw_info.get("formats") or []
-        best = next(
-            (f for f in reversed(formats) if f.get("vcodec") != "none" and f.get("url")),
-            formats[0] if formats else None,
-        )
-        if not best or not best.get("url"):
+        if not formats:
             raise ExtractionError(f"No downloadable stream resolved in {self.name}")
 
-        out_path = Path(output_template.replace("%(ext)s", best.get("ext") or "mp4"))
-        return await _download_direct_stream(
-            best["url"],
-            best.get("http_headers") or BROWSER_HEADERS,
-            out_path,
-            progress_cb=progress_cb,
-            label=f"Downloading via {self.name}",
-        )
+        best_video, best_audio, audio_only = _pick_video_and_audio(formats, format_selector)
+
+        clip_range = extra_opts.get("vdpm_clip_range") if extra_opts else None
+
+        if audio_only:
+            chosen = best_audio or formats[0]
+            out_path = Path(output_template.replace("%(ext)s", chosen.get("ext") or "m4a"))
+            raw_path = Path(await _download_with_proxy_fallback(
+                chosen,
+                out_path,
+                progress_cb=progress_cb,
+                label=f"Downloading audio via {self.name}",
+            ))
+            if clip_range:
+                st, et, _ = clip_range
+                trimmed = raw_path.with_name(f"{raw_path.stem}_trim{raw_path.suffix}")
+                trim_args = ["-ss", f"{st:.3f}"]
+                if et and et > st and et != float("inf"):
+                    trim_args.extend(["-i", str(raw_path), "-t", f"{et - st:.3f}"])
+                else:
+                    trim_args.extend(["-i", str(raw_path)])
+                trim_args.extend(["-c", "copy", str(trimmed)])
+                await _run_ffmpeg_cmd(trim_args)
+                raw_path.unlink(missing_ok=True)
+                trimmed.rename(raw_path)
+            return str(raw_path)
+
+        if not best_video:
+            raise ExtractionError(f"No video stream resolved in {self.name}")
+
+        # Case 1: Single muxed stream (already has audio or no separate audio stream exists)
+        if not best_audio:
+            out_path = Path(output_template.replace("%(ext)s", best_video.get("ext") or "mp4"))
+            raw_path = Path(await _download_with_proxy_fallback(
+                best_video,
+                out_path,
+                progress_cb=progress_cb,
+                label=f"Downloading via {self.name}",
+            ))
+            if clip_range:
+                st, et, exact = clip_range
+                trimmed = raw_path.with_name(f"{raw_path.stem}_trim.mp4")
+                trim_args = ["-ss", f"{st:.3f}", "-i", str(raw_path)]
+                if et and et > st and et != float("inf"):
+                    trim_args.extend(["-t", f"{et - st:.3f}"])
+                if exact:
+                    trim_args.extend(["-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-c:a", "aac", "-b:a", "192k", str(trimmed)])
+                else:
+                    trim_args.extend(["-c", "copy", "-avoid_negative_ts", "make_zero", str(trimmed)])
+                await _run_ffmpeg_cmd(trim_args)
+                raw_path.unlink(missing_ok=True)
+                trimmed.rename(raw_path)
+            return str(raw_path)
+
+        # Case 2: Adaptive video + audio -> parallel download + FFmpeg mux (+ optional trim)
+        v_tmp = Path(output_template.replace("%(ext)s", f"vtmp.{best_video.get('ext') or 'mp4'}"))
+        a_tmp = Path(output_template.replace("%(ext)s", f"atmp.{best_audio.get('ext') or 'm4a'}"))
+        final_ext = merge_output_format or "mp4"
+        out_path = Path(output_template.replace("%(ext)s", final_ext))
+
+        def _v_cb(pct: float, lbl: str) -> None:
+            if progress_cb:
+                progress_cb(min(90.0, pct * 0.85), lbl)
+
+        try:
+            await asyncio.gather(
+                _download_with_proxy_fallback(best_video, v_tmp, progress_cb=_v_cb, label=f"Downloading video via {self.name}"),
+                _download_with_proxy_fallback(best_audio, a_tmp, progress_cb=None, label=f"Downloading audio via {self.name}"),
+            )
+            if progress_cb:
+                progress_cb(94.0, "Muxing video & audio streams")
+            mux_args: list[str] = []
+            if clip_range:
+                st, et, _ = clip_range
+                mux_args.extend(["-ss", f"{st:.3f}", "-i", str(v_tmp), "-ss", f"{st:.3f}", "-i", str(a_tmp)])
+                if et and et > st and et != float("inf"):
+                    mux_args.extend(["-t", f"{et - st:.3f}"])
+            else:
+                mux_args.extend(["-i", str(v_tmp), "-i", str(a_tmp)])
+
+            try:
+                await _run_ffmpeg_cmd([*mux_args, "-c", "copy", "-movflags", "+faststart", str(out_path)])
+            except Exception:
+                await _run_ffmpeg_cmd([
+                    *mux_args,
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(out_path),
+                ])
+            return str(out_path)
+        finally:
+            v_tmp.unlink(missing_ok=True)
+            a_tmp.unlink(missing_ok=True)
 
 
 class CobaltMirrorEngine(DirectStreamBaseEngine):
     name = "Cobalt Federated Mirror"
-    tier = 3
+    tier = 4
     supported_platforms = ("youtube", "facebook", "instagram", "tiktok", "x")
 
     MIRRORS = (
@@ -97,54 +273,88 @@ class CobaltMirrorEngine(DirectStreamBaseEngine):
             "Content-Type": "application/json",
             "User-Agent": BROWSER_HEADERS["User-Agent"],
         }
-        async with httpx.AsyncClient(timeout=14, follow_redirects=True) as client:
-            for endpoint in self.MIRRORS:
+        async with httpx.AsyncClient(timeout=5, follow_redirects=True) as client:
+            async def _probe(endpoint: str) -> ExtractionResult:
+                resp = await client.post(
+                    endpoint,
+                    headers=headers,
+                    json={"url": url, "videoQuality": "1080", "filenameStyle": "basic"},
+                )
+                if resp.status_code != 200:
+                    raise ExtractionError(f"Cobalt {resp.status_code}")
+                data = resp.json()
+                stream_url = data.get("url")
+                if not stream_url:
+                    raise ExtractionError("Cobalt empty URL")
+                info = {
+                    "id": str(abs(hash(url)))[:10],
+                    "title": data.get("filename") or f"{platform.title()} Video",
+                    "uploader": platform.title(),
+                    "duration": 0.0,
+                    "thumbnail": None,
+                    "formats": [
+                        {
+                            "format_id": "cobalt-1080",
+                            "url": stream_url,
+                            "ext": "mp4",
+                            "height": 1080,
+                            "vcodec": "h264",
+                            "acodec": "aac",
+                            "protocol": "https",
+                        }
+                    ],
+                    "webpage_url": url,
+                }
+                return ExtractionResult(
+                    raw_info=info,
+                    engine_name=self.name,
+                    platform=platform,
+                    preview_url=stream_url,
+                    is_direct_stream=True,
+                )
+
+            tasks = [asyncio.create_task(_probe(ep)) for ep in self.MIRRORS]
+            for coro in asyncio.as_completed(tasks):
                 try:
-                    resp = await client.post(
-                        endpoint,
-                        headers=headers,
-                        json={"url": url, "videoQuality": "1080", "filenameStyle": "basic"},
-                    )
-                    if resp.status_code != 200:
-                        continue
-                    data = resp.json()
-                    stream_url = data.get("url")
-                    if not stream_url:
-                        continue
-                    info = {
-                        "id": str(abs(hash(url)))[:10],
-                        "title": data.get("filename") or f"{platform.title()} Video",
-                        "uploader": platform.title(),
-                        "duration": 0.0,
-                        "thumbnail": None,
-                        "formats": [
-                            {
-                                "format_id": "cobalt-1080",
-                                "url": stream_url,
-                                "ext": "mp4",
-                                "height": 1080,
-                                "vcodec": "h264",
-                                "acodec": "aac",
-                                "protocol": "https",
-                            }
-                        ],
-                        "webpage_url": url,
-                    }
-                    return ExtractionResult(
-                        raw_info=info,
-                        engine_name=self.name,
-                        platform=platform,
-                        preview_url=stream_url,
-                        is_direct_stream=True,
-                    )
+                    res = await coro
+                    for t in tasks:
+                        if not t.done():
+                            t.cancel()
+                    return res
                 except Exception:
                     continue
         raise ExtractionError("Cobalt mirrors unreachable or rate-limited")
 
 
+def _parse_codecs_from_type(mime_type: str) -> tuple[str, str]:
+    low = (mime_type or "").lower()
+    m = re.search(r'codecs="([^"]+)"', low)
+    codecs = m.group(1) if m else ""
+    if low.startswith("audio/"):
+        return "none", (codecs or ("opus" if "webm" in low else "aac"))
+    if "," in codecs:
+        vc, ac = codecs.split(",", 1)
+        return vc.strip(), ac.strip()
+    return (codecs or "h264"), "none"
+
+
+def _parse_height(label: Any, size_str: Any) -> tuple[Optional[int], Optional[int]]:
+    h: Optional[int] = None
+    w: Optional[int] = None
+    if isinstance(size_str, str) and "x" in size_str:
+        parts = size_str.lower().split("x", 1)
+        if parts[0].isdigit() and parts[1].isdigit():
+            w, h = int(parts[0]), int(parts[1])
+    if h is None and label:
+        digits = re.match(r"(\d{3,4})p", str(label).strip().lower())
+        if digits:
+            h = int(digits.group(1))
+    return w, h
+
+
 class YouTubeRelayFallbackEngine(DirectStreamBaseEngine):
     name = "YouTube Piped & Invidious Relay"
-    tier = 4
+    tier = 3
     supported_platforms = ("youtube",)
 
     PIPED_HOSTS = (
@@ -152,10 +362,212 @@ class YouTubeRelayFallbackEngine(DirectStreamBaseEngine):
         "https://api.piped.private.coffee",
         "https://pipedapi.adminforge.de",
     )
-    INVIDIOUS_HOSTS = (
+    DEFAULT_INVIDIOUS_HOSTS = (
+        "https://yt.chocolatemoo53.com",
         "https://inv.nadeko.net",
         "https://invidious.nerdvpn.de",
+        "https://invidious.tiekoetter.com",
     )
+
+    _cached_invidious_hosts: list[str] = []
+    _cache_ts: float = 0.0
+
+    async def _discover_invidious_hosts(self, client: httpx.AsyncClient) -> list[str]:
+        now = time.time()
+        if self._cached_invidious_hosts and (now - self._cache_ts) < 600:
+            return self._cached_invidious_hosts
+
+        hosts: list[str] = list(self.DEFAULT_INVIDIOUS_HOSTS)
+        try:
+            r = await client.get("https://api.invidious.io/instances.json", timeout=4)
+            if r.status_code == 200:
+                for entry in r.json():
+                    if not (isinstance(entry, list) and len(entry) >= 2 and isinstance(entry[1], dict)):
+                        continue
+                    domain, meta = entry[0], entry[1]
+                    if meta.get("type") == "https" and domain:
+                        url_h = f"https://{domain}".rstrip("/")
+                        if url_h not in hosts:
+                            hosts.append(url_h)
+        except Exception:
+            pass
+        self._cached_invidious_hosts = hosts[:8]
+        self._cache_ts = now
+        return self._cached_invidious_hosts
+
+    async def _query_piped(self, client: httpx.AsyncClient, host: str, vid: str, url: str) -> ExtractionResult:
+        resp = await client.get(f"{host}/streams/{vid}", headers=BROWSER_HEADERS)
+        if resp.status_code != 200:
+            raise ExtractionError(f"Piped {resp.status_code}")
+        data = resp.json()
+        formats: list[dict[str, Any]] = []
+        for i, vs in enumerate(data.get("videoStreams") or []):
+            if not vs.get("url"):
+                continue
+            h = int(re.sub(r"\D", "", str(vs.get("quality") or "0")) or 0)
+            formats.append(
+                {
+                    "format_id": f"piped-v-{i}",
+                    "url": vs["url"],
+                    "ext": (vs.get("format") or "mp4").lower(),
+                    "height": h,
+                    "width": vs.get("width"),
+                    "fps": vs.get("fps"),
+                    "vcodec": vs.get("codec") or "h264",
+                    "acodec": "none" if vs.get("videoOnly") else "aac",
+                    "tbr": int((vs.get("bitrate") or 0) / 1000) or None,
+                    "protocol": "https",
+                }
+            )
+        for i, aus in enumerate(data.get("audioStreams") or []):
+            if not aus.get("url"):
+                continue
+            formats.append(
+                {
+                    "format_id": f"piped-a-{i}",
+                    "url": aus["url"],
+                    "ext": "m4a",
+                    "vcodec": "none",
+                    "acodec": aus.get("codec") or "aac",
+                    "abr": int((aus.get("bitrate") or 128000) / 1000),
+                    "protocol": "https",
+                }
+            )
+        if not formats:
+            raise ExtractionError("Piped empty formats")
+        info = {
+            "id": vid,
+            "title": data.get("title") or f"YouTube {vid}",
+            "uploader": data.get("uploader") or "YouTube",
+            "duration": float(data.get("duration") or 0),
+            "thumbnail": data.get("thumbnailUrl"),
+            "formats": formats,
+            "chapters": [
+                {
+                    "title": ch.get("title") or f"Chapter {idx + 1}",
+                    "start_time": float(ch.get("start") or 0),
+                    "end_time": float(
+                        data["chapters"][idx + 1].get("start")
+                        if idx + 1 < len(data.get("chapters") or [])
+                        else (data.get("duration") or 0)
+                    ),
+                }
+                for idx, ch in enumerate(data.get("chapters") or [])
+            ],
+            "webpage_url": url,
+        }
+        return ExtractionResult(
+            raw_info=info,
+            engine_name="YouTube Piped Relay",
+            platform="youtube",
+            preview_url=next(
+                (f["url"] for f in formats if f.get("acodec") != "none" and f.get("vcodec") != "none"),
+                None,
+            ),
+            is_direct_stream=True,
+        )
+
+    async def _query_invidious(self, client: httpx.AsyncClient, host: str, vid: str, url: str) -> ExtractionResult:
+        resp = await client.get(f"{host}/api/v1/videos/{vid}", headers=BROWSER_HEADERS)
+        if resp.status_code != 200:
+            raise ExtractionError(f"Invidious {resp.status_code}")
+        data = resp.json()
+        formats: list[dict[str, Any]] = []
+
+        for i, fs in enumerate(data.get("formatStreams") or []):
+            if not fs.get("url"):
+                continue
+            w, h = _parse_height(fs.get("qualityLabel"), fs.get("size"))
+            itag = str(fs.get("itag") or i)
+            proxy_u = f"{host}/latest_version?id={vid}&itag={itag}&local=true"
+            formats.append(
+                {
+                    "format_id": f"inv-fs-{itag}",
+                    "url": fs["url"],
+                    "proxy_url": proxy_u,
+                    "ext": (fs.get("container") or "mp4").lower(),
+                    "width": w,
+                    "height": h or 720,
+                    "fps": fs.get("fps"),
+                    "vcodec": "h264",
+                    "acodec": "aac",
+                    "protocol": "https",
+                }
+            )
+
+        for i, af in enumerate(data.get("adaptiveFormats") or []):
+            if not af.get("url"):
+                continue
+            itag = str(af.get("itag") or f"af{i}")
+            mime_type = str(af.get("type") or "")
+            vc, ac = _parse_codecs_from_type(mime_type)
+            w, h = _parse_height(af.get("qualityLabel"), af.get("size"))
+            if vc != "none" and not h:
+                continue
+            ext = "webm" if "webm" in mime_type.lower() else ("m4a" if vc == "none" else "mp4")
+            clen = int(af["clen"]) if str(af.get("clen") or "").isdigit() else None
+            bitrate_bps = int(af["bitrate"]) if str(af.get("bitrate") or "").isdigit() else None
+            proxy_u = f"{host}/latest_version?id={vid}&itag={itag}&local=true"
+            formats.append(
+                {
+                    "format_id": f"inv-af-{itag}",
+                    "url": af["url"],
+                    "proxy_url": proxy_u,
+                    "ext": ext,
+                    "width": w,
+                    "height": h,
+                    "fps": af.get("fps"),
+                    "vcodec": vc,
+                    "acodec": ac,
+                    "filesize": clen,
+                    "tbr": int(bitrate_bps / 1000) if bitrate_bps and vc != "none" else None,
+                    "abr": int(bitrate_bps / 1000) if bitrate_bps and vc == "none" else None,
+                    "protocol": "https",
+                }
+            )
+
+        if not formats:
+            raise ExtractionError("Invidious empty formats")
+
+        subtitles: dict[str, list[dict[str, str]]] = {}
+        auto_captions: dict[str, list[dict[str, str]]] = {}
+        for cap in data.get("captions") or []:
+            code = str(cap.get("language_code") or "").strip()
+            cap_url = cap.get("url")
+            if not code or not cap_url:
+                continue
+            full_cap_url = f"{host}{cap_url}" if str(cap_url).startswith("/") else str(cap_url)
+            label = str(cap.get("label") or "")
+            bucket = auto_captions if "auto" in label.lower() else subtitles
+            bucket.setdefault(code, []).append({"url": full_cap_url, "ext": "vtt"})
+
+        thumbs = data.get("videoThumbnails") or []
+        best_thumb = next((t.get("url") for t in thumbs if t.get("quality") in ("maxresdefault", "sddefault", "high")), None)
+        if not best_thumb and thumbs:
+            best_thumb = thumbs[0].get("url")
+
+        muxed_preview = next(
+            (f.get("proxy_url") or f["url"] for f in formats if f.get("acodec") != "none" and f.get("vcodec") != "none"),
+            None,
+        )
+        info = {
+            "id": vid,
+            "title": data.get("title") or f"YouTube {vid}",
+            "uploader": data.get("author") or "YouTube",
+            "duration": float(data.get("lengthSeconds") or 0),
+            "thumbnail": best_thumb,
+            "formats": formats,
+            "subtitles": subtitles,
+            "automatic_captions": auto_captions,
+            "webpage_url": url,
+        }
+        return ExtractionResult(
+            raw_info=info,
+            engine_name="YouTube Invidious Relay",
+            platform="youtube",
+            preview_url=muxed_preview,
+            is_direct_stream=True,
+        )
 
     async def extract_info(
         self,
@@ -169,125 +581,26 @@ class YouTubeRelayFallbackEngine(DirectStreamBaseEngine):
             raise ExtractionError("Could not parse YouTube video ID")
         vid = vid_match.group(1)
 
-        async with httpx.AsyncClient(timeout=14, follow_redirects=True) as client:
-            for host in self.PIPED_HOSTS:
-                try:
-                    resp = await client.get(f"{host}/streams/{vid}", headers=BROWSER_HEADERS)
-                    if resp.status_code != 200:
+        async with httpx.AsyncClient(timeout=8, follow_redirects=True) as client:
+            inv_hosts = await self._discover_invidious_hosts(client)
+            tasks = [
+                *[asyncio.create_task(self._query_invidious(client, h, vid, url)) for h in inv_hosts],
+                *[asyncio.create_task(self._query_piped(client, h, vid, url)) for h in self.PIPED_HOSTS],
+            ]
+            try:
+                for coro in asyncio.as_completed(tasks):
+                    try:
+                        res = await coro
+                        for t in tasks:
+                            if not t.done():
+                                t.cancel()
+                        return res
+                    except Exception:
                         continue
-                    data = resp.json()
-                    formats: list[dict[str, Any]] = []
-                    for i, vs in enumerate(data.get("videoStreams") or []):
-                        if not vs.get("url"):
-                            continue
-                        h = int(re.sub(r"\D", "", str(vs.get("quality") or "0")) or 0)
-                        formats.append(
-                            {
-                                "format_id": f"piped-v-{i}",
-                                "url": vs["url"],
-                                "ext": (vs.get("format") or "mp4").lower(),
-                                "height": h,
-                                "width": vs.get("width"),
-                                "fps": vs.get("fps"),
-                                "vcodec": vs.get("codec") or "h264",
-                                "acodec": "none" if vs.get("videoOnly") else "aac",
-                                "tbr": int((vs.get("bitrate") or 0) / 1000) or None,
-                                "protocol": "https",
-                            }
-                        )
-                    for i, aus in enumerate(data.get("audioStreams") or []):
-                        if not aus.get("url"):
-                            continue
-                        formats.append(
-                            {
-                                "format_id": f"piped-a-{i}",
-                                "url": aus["url"],
-                                "ext": "m4a",
-                                "vcodec": "none",
-                                "acodec": aus.get("codec") or "aac",
-                                "abr": int((aus.get("bitrate") or 128000) / 1000),
-                                "protocol": "https",
-                            }
-                        )
-                    if not formats:
-                        continue
-                    info = {
-                        "id": vid,
-                        "title": data.get("title") or f"YouTube {vid}",
-                        "uploader": data.get("uploader") or "YouTube",
-                        "duration": float(data.get("duration") or 0),
-                        "thumbnail": data.get("thumbnailUrl"),
-                        "formats": formats,
-                        "chapters": [
-                            {
-                                "title": ch.get("title") or f"Chapter {idx + 1}",
-                                "start_time": float(ch.get("start") or 0),
-                                "end_time": float(
-                                    data["chapters"][idx + 1].get("start")
-                                    if idx + 1 < len(data.get("chapters") or [])
-                                    else (data.get("duration") or 0)
-                                ),
-                            }
-                            for idx, ch in enumerate(data.get("chapters") or [])
-                        ],
-                        "webpage_url": url,
-                    }
-                    return ExtractionResult(
-                        raw_info=info,
-                        engine_name="YouTube Piped Relay",
-                        platform="youtube",
-                        preview_url=next(
-                            (f["url"] for f in formats if f.get("acodec") != "none" and f.get("vcodec") != "none"),
-                            None,
-                        ),
-                        is_direct_stream=True,
-                    )
-                except Exception:
-                    continue
-
-            for host in self.INVIDIOUS_HOSTS:
-                try:
-                    resp = await client.get(f"{host}/api/v1/videos/{vid}", headers=BROWSER_HEADERS)
-                    if resp.status_code != 200:
-                        continue
-                    data = resp.json()
-                    formats = []
-                    for i, fs in enumerate(data.get("formatStreams") or []):
-                        if not fs.get("url"):
-                            continue
-                        h = int(re.sub(r"\D", "", str(fs.get("qualityLabel") or "720")) or 720)
-                        formats.append(
-                            {
-                                "format_id": f"inv-{i}",
-                                "url": fs["url"],
-                                "ext": "mp4",
-                                "height": h,
-                                "vcodec": "h264",
-                                "acodec": "aac",
-                                "protocol": "https",
-                            }
-                        )
-                    if not formats:
-                        continue
-                    thumbs = data.get("videoThumbnails") or []
-                    info = {
-                        "id": vid,
-                        "title": data.get("title") or f"YouTube {vid}",
-                        "uploader": data.get("author") or "YouTube",
-                        "duration": float(data.get("lengthSeconds") or 0),
-                        "thumbnail": thumbs[0].get("url") if thumbs else None,
-                        "formats": formats,
-                        "webpage_url": url,
-                    }
-                    return ExtractionResult(
-                        raw_info=info,
-                        engine_name="YouTube Invidious Relay",
-                        platform="youtube",
-                        preview_url=formats[0]["url"],
-                        is_direct_stream=True,
-                    )
-                except Exception:
-                    continue
+            finally:
+                for t in tasks:
+                    if not t.done():
+                        t.cancel()
 
         raise ExtractionError("YouTube relay mirrors unavailable")
 
