@@ -17,10 +17,14 @@ import {
 import type {
   AudioFormat,
   ClipPiece,
+  DownloadRequest,
   JobStatusResponse,
   PlatformId,
   VideoInspectResponse,
 } from "../types";
+import {
+  browserInvidiousInspect,
+} from "../utils/browserRelay";
 import { ClippingStudio } from "./ClippingStudio";
 import { PlatformIcon } from "./PlatformIcon";
 import { QualitySelector } from "./QualitySelector";
@@ -37,44 +41,7 @@ interface PlatformWorkspaceProps {
     autoInspect: boolean;
     nonce: number;
   } | null;
-  onJobCreated: (job: JobStatusResponse) => void;
-}
-
-function extractYouTubeId(url: string): string | null {
-  const m = url.match(/(?:v=|youtu\.be\/|shorts\/|embed\/)([A-Za-z0-9_-]{11})/);
-  return m ? m[1] : null;
-}
-
-async function browserInvidiousFallback(
-  url: string
-): Promise<VideoInspectResponse | null> {
-  const vid = extractYouTubeId(url);
-  if (!vid) return null;
-  const hosts = [
-    "https://yt.chocolatemoo53.com",
-    "https://inv.nadeko.net",
-    "https://invidious.nerdvpn.de",
-  ];
-  for (const host of hosts) {
-    try {
-      const resp = await fetch(`${host}/api/v1/videos/${vid}`);
-      if (!resp.ok) continue;
-      const json = (await resp.json()) as Record<string, unknown>;
-      const hasFormats =
-        (Array.isArray(json.adaptiveFormats) && json.adaptiveFormats.length > 0) ||
-        (Array.isArray(json.formatStreams) && json.formatStreams.length > 0);
-      if (!hasFormats) continue;
-      return await apiClient.inspectInvidiousPayload({
-        url,
-        vid,
-        host,
-        payload: json,
-      });
-    } catch {
-      // try next relay
-    }
-  }
-  return null;
+  onJobCreated: (job: JobStatusResponse, rawReq?: DownloadRequest, engineUsed?: string) => void;
 }
 
 export const PlatformWorkspace: React.FC<PlatformWorkspaceProps> = ({
@@ -135,19 +102,67 @@ export const PlatformWorkspace: React.FC<PlatformWorkspaceProps> = ({
       setError(null);
       try {
         let res: VideoInspectResponse;
-        try {
+        if (platform === "youtube") {
+          // Race Render server extraction against Browser CORS Relay (capped wait so inspect stays ~2-3s!)
+          const serverP = apiClient.inspectVideo({ url: normalized, platform });
+          const browserP = browserInvidiousInspect(normalized);
+
+          res = await new Promise<VideoInspectResponse>((resolve, reject) => {
+            let settled = false;
+            let serverErr: unknown = null;
+            let browserDone = false;
+            let browserRes: VideoInspectResponse | null = null;
+            let fastGraceTimer: ReturnType<typeof setTimeout> | null = null;
+
+            const finish = (val: VideoInspectResponse) => {
+              if (settled) return;
+              settled = true;
+              if (fastGraceTimer) clearTimeout(fastGraceTimer);
+              resolve(val);
+            };
+
+            serverP
+              .then((sVal) => finish(sVal))
+              .catch((err) => {
+                serverErr = err;
+                if (browserRes) finish(browserRes);
+                else if (browserDone && !settled) {
+                  settled = true;
+                  reject(err);
+                }
+              });
+
+            browserP
+              .then((bVal) => {
+                browserDone = true;
+                browserRes = bVal;
+                if (bVal) {
+                  if (serverErr) {
+                    finish(bVal);
+                  } else {
+                    // Give server up to 1s extra if it's about to finish; otherwise display browser relay immediately
+                    fastGraceTimer = setTimeout(() => {
+                      if (!settled && browserRes) finish(browserRes);
+                    }, 1000);
+                  }
+                } else if (serverErr && !settled) {
+                  settled = true;
+                  reject(serverErr);
+                }
+              })
+              .catch(() => {
+                browserDone = true;
+                if (serverErr && !settled) {
+                  settled = true;
+                  reject(serverErr);
+                }
+              });
+          });
+        } else {
           res = await apiClient.inspectVideo({
             url: normalized,
             platform,
           });
-        } catch (primaryErr) {
-          if (platform === "youtube") {
-            const bridged = await browserInvidiousFallback(normalized);
-            if (!bridged) throw primaryErr;
-            res = bridged;
-          } else {
-            throw primaryErr;
-          }
         }
         if (res.platform && res.platform !== platform) {
           onSwitchWithUrl(res.platform, normalized, true);
@@ -242,22 +257,38 @@ export const PlatformWorkspace: React.FC<PlatformWorkspaceProps> = ({
     if (!video) return;
     setSubmitting(true);
     setError(null);
+    const reqPayload: DownloadRequest = {
+      url: video.url,
+      platform: video.platform,
+      quality_id: selectedQuality,
+      audio_format: audioFormat,
+      save_data: saveData,
+      subtitle_lang: subtitleLang || null,
+      embed_subtitles: embedSubtitles,
+      subtitles_only: subtitlesOnly,
+      transcript_only: transcriptOnly,
+      thumbnail_only: thumbnailOnly,
+      pieces: effectivePieces(),
+      exact_cut: exactCut,
+    };
     try {
-      const job = await apiClient.startDownload({
-        url: video.url,
-        platform: video.platform,
-        quality_id: selectedQuality,
-        audio_format: audioFormat,
-        save_data: saveData,
-        subtitle_lang: subtitleLang || null,
-        embed_subtitles: embedSubtitles,
-        subtitles_only: subtitlesOnly,
-        transcript_only: transcriptOnly,
-        thumbnail_only: thumbnailOnly,
-        pieces: effectivePieces(),
-        exact_cut: exactCut,
-      });
-      onJobCreated(job);
+      if (video.engine_used === "Browser Relay Bridge") {
+        const localJob: JobStatusResponse = {
+          job_id: `local_${Date.now()}`,
+          status: "downloading",
+          progress: 5,
+          stage_label: "Starting browser stream transfer...",
+          engine_used: "Browser Relay Bridge",
+          title: video.title,
+          platform: video.platform,
+          artifacts: [],
+          created_at: Date.now() / 1000,
+        };
+        onJobCreated(localJob, reqPayload, video.engine_used);
+        return;
+      }
+      const job = await apiClient.startDownload(reqPayload);
+      onJobCreated(job, reqPayload, video.engine_used);
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Could not queue download"

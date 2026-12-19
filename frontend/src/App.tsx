@@ -12,8 +12,10 @@ import { Portal3D } from "./components/Portal3D";
 import { ProfileModal } from "./components/ProfileModal";
 import { SupportChatWidget } from "./components/SupportChatWidget";
 import { TopNav, type AppView } from "./components/TopNav";
+import { downloadViaBrowserRelay } from "./utils/browserRelay";
 import type {
   AppConfigState,
+  DownloadRequest,
   JobStatusResponse,
   PlatformId,
   UserProfile,
@@ -44,10 +46,13 @@ export function App() {
     nonce: number;
   } | null>(null);
   const [jobs, setJobs] = useState<JobStatusResponse[]>([]);
+  const [localJobs, setLocalJobs] = useState<JobStatusResponse[]>([]);
   const [profileOpen, setProfileOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
   const prevActiveIdsRef = useRef<Set<string>>(new Set());
+  const reqMapRef = useRef<Map<string, DownloadRequest>>(new Map());
+  const rescuedIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     const root = document.documentElement;
@@ -67,6 +72,53 @@ export function App() {
     boot();
   }, []);
 
+  const runBrowserRelayJob = (localJobId: string, req: DownloadRequest) => {
+    void downloadViaBrowserRelay(req, (pct, stage) => {
+      setLocalJobs((prev) =>
+        prev.map((j) =>
+          j.job_id === localJobId
+            ? { ...j, progress: pct, stage_label: stage }
+            : j
+        )
+      );
+    })
+      .then(({ title, artifacts }) => {
+        setLocalJobs((prev) =>
+          prev.map((j) =>
+            j.job_id === localJobId
+              ? {
+                  ...j,
+                  title,
+                  status: "completed",
+                  progress: 100,
+                  stage_label: "Saved to Downloads",
+                  artifacts,
+                }
+              : j
+          )
+        );
+        setToast(`Ready! Downloading "${title}"`);
+        setTimeout(() => setToast(null), 4500);
+      })
+      .catch((err) => {
+        setLocalJobs((prev) =>
+          prev.map((j) =>
+            j.job_id === localJobId
+              ? {
+                  ...j,
+                  status: "failed",
+                  stage_label: "Failed",
+                  error:
+                    err instanceof Error
+                      ? err.message
+                      : "Browser relay download failed",
+                }
+              : j
+          )
+        );
+      });
+  };
+
   useEffect(() => {
     if (!appState?.user) return;
     let mounted = true;
@@ -74,6 +126,34 @@ export function App() {
       try {
         const list = await apiClient.listJobs();
         if (!mounted) return;
+
+        // If a server YouTube job fails due to cloud IP block, rescue it seamlessly via Browser Relay
+        const failedRescuable = list.filter(
+          (j) =>
+            j.status === "failed" &&
+            j.platform === "youtube" &&
+            !rescuedIdsRef.current.has(j.job_id) &&
+            reqMapRef.current.has(j.job_id)
+        );
+        for (const fJob of failedRescuable) {
+          rescuedIdsRef.current.add(fJob.job_id);
+          const origReq = reqMapRef.current.get(fJob.job_id)!;
+          apiClient.deleteJob(fJob.job_id).catch(() => {});
+          const rescueId = `rescue_${fJob.job_id}`;
+          const rescueJob: JobStatusResponse = {
+            ...fJob,
+            job_id: rescueId,
+            status: "downloading",
+            progress: 8,
+            stage_label: "Switching to fast browser relay...",
+            error: null,
+          };
+          setLocalJobs((prev) => [
+            rescueJob,
+            ...prev.filter((x) => x.job_id !== rescueId),
+          ]);
+          runBrowserRelayJob(rescueId, origReq);
+        }
 
         const newlyFinished = list.filter(
           (j) =>
@@ -90,7 +170,9 @@ export function App() {
             .filter((j) => j.status !== "completed" && j.status !== "failed")
             .map((j) => j.job_id)
         );
-        setJobs(list);
+        setJobs(
+          list.filter((j) => !rescuedIdsRef.current.has(j.job_id))
+        );
       } catch {
         // ignore transient polling error
       }
@@ -148,7 +230,24 @@ export function App() {
     setTimeout(() => setToast(null), 3500);
   };
 
-  const handleJobCreated = (job: JobStatusResponse) => {
+  const handleJobCreated = (
+    job: JobStatusResponse,
+    rawReq?: DownloadRequest,
+    engineUsed?: string
+  ) => {
+    if (rawReq) {
+      reqMapRef.current.set(job.job_id, rawReq);
+    }
+    if (engineUsed === "Browser Relay Bridge" && rawReq) {
+      setLocalJobs((prev) => [
+        job,
+        ...prev.filter((j) => j.job_id !== job.job_id),
+      ]);
+      runBrowserRelayJob(job.job_id, rawReq);
+      setToast("Download started — track it in Downloads");
+      setTimeout(() => setToast(null), 3000);
+      return;
+    }
     prevActiveIdsRef.current.add(job.job_id);
     setJobs((prev) => [job, ...prev.filter((j) => j.job_id !== job.job_id)]);
     setToast("Download started — track it in Downloads");
@@ -160,9 +259,16 @@ export function App() {
     setJobs((prev) =>
       prev.filter((j) => j.status !== "failed" && j.status !== "completed")
     );
+    setLocalJobs((prev) =>
+      prev.filter((j) => j.status !== "failed" && j.status !== "completed")
+    );
   };
 
   const handleDeleteJob = async (id: string) => {
+    if (id.startsWith("local_") || id.startsWith("rescue_")) {
+      setLocalJobs((prev) => prev.filter((j) => j.job_id !== id));
+      return;
+    }
     await apiClient.deleteJob(id);
     setJobs((prev) => prev.filter((j) => j.job_id !== id));
   };
@@ -181,7 +287,8 @@ export function App() {
     );
   }
 
-  const activeDownloadCount = jobs.filter(
+  const combinedJobs = [...localJobs, ...jobs];
+  const activeDownloadCount = combinedJobs.filter(
     (j) => j.status !== "completed" && j.status !== "failed"
   ).length;
 
@@ -215,7 +322,7 @@ export function App() {
               className="h-full overflow-y-auto overflow-x-hidden apple-scroll"
             >
               <DownloadsQueue
-                jobs={jobs}
+                jobs={combinedJobs}
                 onClearFinished={handleClearFinished}
                 onDeleteJob={handleDeleteJob}
                 onGoToHistory={() => setActiveView("history")}

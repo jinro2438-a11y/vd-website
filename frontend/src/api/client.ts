@@ -108,6 +108,20 @@ export const apiClient = {
     });
   },
 
+  recordHistory(payload: {
+    url: string;
+    title: string;
+    platform: string;
+    quality_id: string;
+    save_data: boolean;
+    total_bytes: number;
+  }): Promise<{ recorded: boolean; id: string }> {
+    return requestJson<{ recorded: boolean; id: string }>("/api/history/record", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
   checkUpdates(): Promise<UpdateCheckResponse> {
     return requestJson<UpdateCheckResponse>("/api/updates/check");
   },

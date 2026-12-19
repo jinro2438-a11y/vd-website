@@ -248,6 +248,38 @@ async def clear_user_history(request: Request):
     return {"cleared": True}
 
 
+class RecordHistoryRequest(BaseModel):
+    url: str
+    title: str
+    platform: str = "youtube"
+    quality_id: str = "1080p"
+    save_data: bool = False
+    total_bytes: int = 0
+
+
+@app.post("/api/history/record")
+async def record_browser_history(body: RecordHistoryRequest, request: Request):
+    import time as _time
+    import uuid as _uuid
+
+    user = await _require_user(request)
+    entry = HistoryEntry(
+        id=f"br_{_uuid.uuid4().hex[:10]}",
+        user_email=user.email,
+        url=body.url,
+        title=body.title,
+        platform=body.platform,
+        quality_id=body.quality_id,
+        save_data=body.save_data,
+        total_bytes=body.total_bytes,
+        file_paths=[],
+        created_at=_time.time(),
+    )
+    local_db.add_history(entry)
+    await cloud_service.sync_download_event(entry)
+    return {"recorded": True, "id": entry.id}
+
+
 # --- Updates & Admin / Moderator Console ---
 
 

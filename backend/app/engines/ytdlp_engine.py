@@ -63,10 +63,10 @@ def _base_ydl_opts(
         "no_warnings": True,
         "noplaylist": True,
         "geo_bypass": True,
-        "socket_timeout": 8 if for_inspect else 60,
-        "retries": 1 if for_inspect else 10,
-        "fragment_retries": 1 if for_inspect else 10,
-        "file_access_retries": 2 if for_inspect else 5,
+        "socket_timeout": 5 if for_inspect else 60,
+        "retries": 0 if for_inspect else 10,
+        "fragment_retries": 0 if for_inspect else 10,
+        "file_access_retries": 1 if for_inspect else 5,
         "concurrent_fragment_downloads": 8,
         "http_chunk_size": 10485760,
         "buffersize": 65536,
@@ -107,7 +107,7 @@ class YtDlpPrimaryEngine(EngineStrategy):
             return {
                 "extractor_args": {
                     "youtube": {
-                        "player_client": ["default", "-tv"],
+                        "player_client": ["mweb", "ios"],
                     }
                 }
             }

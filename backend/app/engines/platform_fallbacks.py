@@ -273,7 +273,7 @@ class CobaltMirrorEngine(DirectStreamBaseEngine):
             "Content-Type": "application/json",
             "User-Agent": BROWSER_HEADERS["User-Agent"],
         }
-        async with httpx.AsyncClient(timeout=5, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=3.5, follow_redirects=True) as client:
             async def _probe(endpoint: str) -> ExtractionResult:
                 resp = await client.post(
                     endpoint,
@@ -602,7 +602,7 @@ class YouTubeRelayFallbackEngine(DirectStreamBaseEngine):
         vid = vid_match.group(1)
 
         errs: list[str] = []
-        async with httpx.AsyncClient(timeout=12, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=4.5, follow_redirects=True) as client:
             inv_hosts = await self._discover_invidious_hosts(client)
             tasks = [
                 *[asyncio.create_task(self._query_invidious(client, h, vid, url)) for h in inv_hosts],
